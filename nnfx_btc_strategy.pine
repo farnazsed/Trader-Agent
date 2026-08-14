@@ -1,0 +1,299 @@
+//@version=5
+strategy("NNFX BTC/USDT 1H System", 
+     overlay=true, 
+     default_qty_type=strategy.cash, 
+     default_qty_value=10000,
+     commission_type=strategy.commission.percent,
+     commission_value=0.05,
+     slippage=2,
+     pyramiding=0,
+     initial_capital=10000,
+     currency=currency.USD)
+
+// =============================================================================
+// NNFX BTC/USDT 1H System - No Nonsense Forex Methodology
+// Baseline: HMA | Confirmation: SSL Channel | Filter: ATR Expansion
+// Risk: 1% per trade | Stops: ATR-based | Exits: Signal flip + Trailing
+// =============================================================================
+
+// -------------------------
+// INPUTS GROUP: Strategy Settings
+// -------------------------
+grp_strategy = "Strategy Settings"
+riskPercent = input.float(1.0, "Risk % per Trade", minval=0.1, maxval=100, step=0.1, group=grp_strategy)
+atrLength = input.int(14, "ATR Length", minval=1, group=grp_strategy)
+atrMultiplier = input.float(1.5, "ATR Stop Multiplier", minval=0.5, step=0.1, group=grp_strategy)
+useTrailing = input.bool(true, "Enable Trailing Stop", group=grp_strategy)
+trailingStartR = input.float(1.0, "Trailing Start (R multiples)", minval=0.5, step=0.5, group=grp_strategy)
+trailingMultiplier = input.float(1.0, "Trailing Stop Multiplier", minval=0.5, step=0.1, group=grp_strategy)
+
+// -------------------------
+// INPUTS GROUP: Baseline Settings
+// -------------------------
+grp_baseline = "Baseline Settings"
+hmaPeriod = input.int(50, "HMA Period", minval=1, group=grp_baseline)
+baselineType = input.string("HMA", "Baseline Type", options=["HMA", "ALMA", "WMA"], group=grp_baseline)
+
+// -------------------------
+// INPUTS GROUP: Confirmation Settings
+// -------------------------
+grp_confirmation = "Confirmation Settings"
+sslPeriod = input.int(10, "SSL Channel Period", minval=1, group=grp_confirmation)
+
+// -------------------------
+// INPUTS GROUP: Volume/Volatility Filter
+// -------------------------
+grp_filter = "Volume/Volatility Filter"
+useVolFilter = input.bool(true, "Enable ATR Volatility Filter", group=grp_filter)
+volFilterThreshold = input.float(0.8, "Volatility Threshold (vs Avg ATR)", minval=0.1, step=0.1, group=grp_filter)
+volFilterLookback = input.int(50, "Volatility Lookback", minval=10, group=grp_filter)
+
+// -------------------------
+// INPUTS GROUP: Risk Filters
+// -------------------------
+grp_risk = "Risk Management Filters"
+maxDailyLossPct = input.float(3.0, "Max Daily Loss %", minval=0, step=0.5, group=grp_risk)
+maxConsecLosses = input.int(3, "Max Consecutive Losses", minval=0, group=grp_risk)
+maxTradesPerDay = input.int(5, "Max Trades Per Day", minval=0, group=grp_risk)
+
+// -------------------------
+// INPUTS GROUP: Visuals & Table
+// -------------------------
+grp_visuals = "Visuals & Dashboard"
+showBaseline = input.bool(true, "Show Baseline", group=grp_visuals)
+showSSL = input.bool(true, "Show SSL Channel", group=grp_visuals)
+showStops = input.bool(true, "Show Stop Levels", group=grp_visuals)
+showDashboard = input.bool(true, "Show Dashboard", group=grp_visuals)
+
+// -------------------------
+// INPUTS GROUP: Alerts
+// -------------------------
+grp_alerts = "Alert Toggles"
+alertEntries = input.bool(true, "Alert on Entries", group=grp_alerts)
+alertExits = input.bool(true, "Alert on Exits", group=grp_alerts)
+alertStops = input.bool(true, "Alert on Stops", group=grp_alerts)
+alertPauses = input.bool(true, "Alert on Pauses", group=grp_alerts)
+
+// -------------------------
+// CALCULATIONS: Baseline
+// -------------------------
+// HMA Calculation - ensure all lengths are integers
+hma_wma1 = ta.wma(close, math.round(hmaPeriod / 2))
+hma_wma2 = ta.wma(close, hmaPeriod)
+hma_sqrt = math.round(math.sqrt(hmaPeriod))
+baseline_hma = 2 * hma_wma1 - hma_wma2
+baseline = ta.wma(baseline_hma, hma_sqrt)
+
+// ALMA Calculation (alternative)
+almaBaseline = ta.alma(close, hmaPeriod, 0.85, 6)
+
+// WMA Calculation (alternative)
+wmaBaseline = ta.wma(close, hmaPeriod)
+
+// Select baseline type
+finalBaseline = baselineType == "HMA" ? baseline : baselineType == "ALMA" ? almaBaseline : wmaBaseline
+
+// Baseline slope
+baselineSlope = finalBaseline - finalBaseline[1]
+bullishBaseline = baselineSlope > 0
+bearishBaseline = baselineSlope < 0
+
+// -------------------------
+// CALCULATIONS: SSL Channel (Confirmation)
+// -------------------------
+high_val = ta.highest(high, sslPeriod)
+low_val = ta.lowest(low, sslPeriod)
+
+var float hlv_series = na
+hlv_series := close > hlv_series[1] ? high_val : low_val
+
+sslUp = hlv_series < low_val ? high_val : hlv_series
+sslDown = hlv_series > high_val ? low_val : hlv_series
+
+bullishSSL = close > sslDown
+bearishSSL = close < sslUp
+
+// -------------------------
+// CALCULATIONS: ATR & Volatility Filter
+// -------------------------
+atr = ta.atr(atrLength)
+avgAtr = ta.sma(atr, volFilterLookback)
+volFilterPass = useVolFilter ? atr >= (avgAtr * volFilterThreshold) : true
+
+// -------------------------
+// CALCULATIONS: Entry Conditions
+// -------------------------
+longCondition = bullishBaseline and bullishSSL and volFilterPass
+shortCondition = bearishBaseline and bearishSSL and volFilterPass
+
+// -------------------------
+// RISK MANAGEMENT: Circuit Breakers
+// -------------------------
+var float dailyPL = 0.0
+var int tradesToday = 0
+var int consecLosses = 0
+var float peakEquity = strategy.equity
+var bool paused = false
+var string pauseReason = ""
+
+// Reset daily stats on new day
+newDay = ta.change(time("D")) != 0
+if newDay
+    dailyPL := 0.0
+    tradesToday := 0
+    peakEquity := strategy.equity
+    paused := false
+    pauseReason := ""
+
+// Check circuit breakers
+dailyLossLimitHit = maxDailyLossPct > 0 and (dailyPL / strategy.equity) <= (-maxDailyLossPct / 100)
+consecLossLimitHit = maxConsecLosses > 0 and consecLosses >= maxConsecLosses
+tradeLimitHit = maxTradesPerDay > 0 and tradesToday >= maxTradesPerDay
+
+if dailyLossLimitHit
+    paused := true
+    pauseReason := "Daily Loss Limit"
+else if consecLossLimitHit
+    paused := true
+    pauseReason := "Max Consecutive Losses"
+else if tradeLimitHit
+    paused := true
+    pauseReason := "Max Trades/Day"
+else
+    paused := false
+    pauseReason := ""
+
+// -------------------------
+// POSITION SIZING: 1% Risk
+// -------------------------
+stopDistanceLong = atr * atrMultiplier
+stopDistanceShort = atr * atrMultiplier
+
+riskAmount = strategy.equity * (riskPercent / 100)
+longQty = riskAmount / stopDistanceLong
+shortQty = riskAmount / stopDistanceShort
+
+// -------------------------
+// EXECUTION: Entries
+// -------------------------
+if not paused
+    if longCondition and strategy.position_size == 0
+        strategy.entry("Long", strategy.long, qty=longQty, comment="Long Entry")
+        tradesToday += 1
+    
+    if shortCondition and strategy.position_size == 0
+        strategy.entry("Short", strategy.short, qty=shortQty, comment="Short Entry")
+        tradesToday += 1
+
+// -------------------------
+// EXITS: Stops & Targets
+// -------------------------
+longStop = strategy.position_avg_price - stopDistanceLong
+shortStop = strategy.position_avg_price + stopDistanceShort
+
+var float longTrailStop = na
+var float shortTrailStop = na
+var bool trailActive = false
+
+if strategy.position_size > 0
+    profitR = (close - strategy.position_avg_price) / stopDistanceLong
+    if useTrailing and profitR >= trailingStartR
+        trailActive := true
+        newTrail = close - (atr * trailingMultiplier)
+        longTrailStop := math.max(na(longTrailStop) ? newTrail : longTrailStop, newTrail)
+    
+    if trailActive
+        strategy.exit("Long Exit", "Long", stop=longTrailStop, comment="Long Trail")
+    else
+        strategy.exit("Long Exit", "Long", stop=longStop, comment="Long Stop")
+
+if strategy.position_size < 0
+    profitR = (strategy.position_avg_price - close) / stopDistanceShort
+    if useTrailing and profitR >= trailingStartR
+        trailActive := true
+        newTrail = close + (atr * trailingMultiplier)
+        shortTrailStop := math.min(na(shortTrailStop) ? newTrail : shortTrailStop, newTrail)
+    
+    if trailActive
+        strategy.exit("Short Exit", "Short", stop=shortTrailStop, comment="Short Trail")
+    else
+        strategy.exit("Short Exit", "Short", stop=shortStop, comment="Short Stop")
+
+// Signal-based exits
+if strategy.position_size > 0 and bearishSSL
+    strategy.close("Long", comment="Long Signal Exit")
+if strategy.position_size < 0 and bullishSSL
+    strategy.close("Short", comment="Short Signal Exit")
+
+// -------------------------
+// TRACKING: P&L & Consecutive Losses
+// -------------------------
+var float lastEquity = strategy.equity
+var int lastClosedTrades = 0
+
+if strategy.closedtrades > lastClosedTrades
+    tradeProfit = strategy.equity - lastEquity
+    
+    if strategy.position_size != 0
+        openPL = (close - strategy.position_avg_price) * strategy.position_size
+        tradeProfit = tradeProfit - openPL
+    
+    if tradeProfit < 0
+        consecLosses += 1
+    else
+        consecLosses := 0
+    
+    dailyPL += tradeProfit
+    lastClosedTrades := strategy.closedtrades
+
+lastEquity := strategy.equity
+
+if strategy.equity > peakEquity
+    peakEquity := strategy.equity
+
+currentDrawdown = ((peakEquity - strategy.equity) / peakEquity) * 100
+
+// -------------------------
+// VISUALS: Plots
+// -------------------------
+plot(showBaseline ? finalBaseline : na, "Baseline", color=color.blue, linewidth=2)
+plot(showSSL ? sslUp : na, "SSL Up", color=color.green, linewidth=1)
+plot(showSSL ? sslDown : na, "SSL Down", color=color.red, linewidth=1)
+
+plot(showStops and strategy.position_size > 0 ? longStop : na, "Long Stop", color=color.red, style=plot.style_circles)
+plot(showStops and strategy.position_size < 0 ? shortStop : na, "Short Stop", color=color.green, style=plot.style_circles)
+
+plotshape(longCondition and not paused and strategy.position_size == 0, "Long Signal", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(shortCondition and not paused and strategy.position_size == 0, "Short Signal", shape.triangledown, location.abovebar, color.red, size=size.small)
+
+// -------------------------
+// DASHBOARD
+// -------------------------
+var table dashTable = table.new(position.top_right, 2, 10, bgcolor=color.black, border_width=1)
+
+if showDashboard
+    posText = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    posColor = strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.gray
+    
+    dailyPLPct = (dailyPL / strategy.equity) * 100
+    
+    table.cell(dashTable, 0, 0, "NNFX Dashboard", text_color=color.white, bgcolor=color.dark_gray)
+    table.cell(dashTable, 0, 1, "ATR: " + str.tostring(atr, "#.##"), text_color=color.white)
+    table.cell(dashTable, 0, 2, "Stop Dist: " + str.tostring(stopDistanceLong, "#.##"), text_color=color.white)
+    table.cell(dashTable, 0, 3, "Position: " + posText, text_color=posColor)
+    table.cell(dashTable, 0, 4, "Daily P&L: " + str.tostring(dailyPL, "#.##") + " (" + str.tostring(dailyPLPct, "#.##") + "%)", text_color=dailyPL >= 0 ? color.green : color.red)
+    table.cell(dashTable, 0, 5, "Consec Losses: " + str.tostring(consecLosses), text_color=consecLosses > 0 ? color.orange : color.white)
+    table.cell(dashTable, 0, 6, "Trades Today: " + str.tostring(tradesToday), text_color=color.white)
+    table.cell(dashTable, 0, 7, "Drawdown: " + str.tostring(currentDrawdown, "#.##") + "%", text_color=currentDrawdown > 0 ? color.red : color.white)
+    table.cell(dashTable, 0, 8, "Status: " + (paused ? "PAUSED" : "ACTIVE"), text_color=paused ? color.red : color.green)
+    if paused
+        table.cell(dashTable, 0, 9, "Reason: " + pauseReason, text_color=color.red, bgcolor=color.yellow)
+
+// -------------------------
+// ALERTS
+// -------------------------
+alertcondition(longCondition and not paused, "Long Entry", "NNFX Long Entry triggered")
+alertcondition(shortCondition and not paused, "Short Entry", "NNFX Short Entry triggered")
+alertcondition(strategy.position_size > 0 and bearishSSL, "Long Exit", "NNFX Long Exit signal")
+alertcondition(strategy.position_size < 0 and bullishSSL, "Short Exit", "NNFX Short Exit signal")
+alertcondition(paused, "Trading Paused", "NNFX Trading paused")
